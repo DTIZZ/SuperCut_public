@@ -1,0 +1,7 @@
+<resources>
+    <string name="app_name">SuperCut</string>
+    <string name="export_notification_channel_name">Video Export</string>
+    <string name="export_notification_channel_description">Shows progress while exporting trimmed videos.</string>
+    <string name="export_notification_title">Exporting video</string>
+    <string name="export_notification_cancel">Cancel</string>
+</resources>
