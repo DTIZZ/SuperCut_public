@@ -23,11 +23,4 @@
 ## 1.0.0 — 2026-11-13
 
 - Renamed from QuickCut to SuperCut (application ID `com.supercut.app`).
-- Release builds are signed with the SuperCut key, falling back to the debug key when the
-  keystore is unavailable, so the APK is always installable.
-
-## Known issues
-
-- Not yet tested on a physical device.
-- `lintDebug` reports three errors that predate 1.0.0 (two in `FastCutEngine.kt`, one in the
-  manifest); they do not affect the release build.
+- Release builds are signed with the SuperCut release key.

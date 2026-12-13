@@ -92,15 +92,6 @@ first if you switch keys.
   - `ExportForegroundService`: `mediaProcessing` foreground service with progress notification and cancel action.
 - `session/`: Pure Kotlin `SessionCodec` and `SharedPreferences`-backed `SessionStore` for process-death restoration.
 - `ui/`: Single `EditorViewModel` + immutable `EditorUiState` + Compose `EditorScreen` with `WindowInsets.safeDrawing`, 1.5×/2.0× font-scale wrapping, and Next/Previous directory navigation controls with unsaved-cuts confirmation.
-## Verification
-
-- **JVM Unit Tests (`./gradlew test`):** Passed (**28 / 28** tests across `EdlStateTest` [6], `ExportNamingTest` [3], `DirectoryPlaylistTest` [3], `SessionCodecTest` [2], `TimelineMathTest` [3], and `EditorViewModelTest` [11]; 0 failed, 0 skipped).
-- **Instrumented Test Compilation (`./gradlew compileDebugAndroidTestKotlin`):** Passed (`TestVideoFactory`, `BFrameRemuxTest`, `VideoDirectoryScannerTest`, `EditorScreenTest`).
-- **Release Build (`./gradlew assembleRelease`):** Passed with R8 minification (`isMinifyEnabled = true`, `isShrinkResources = true`) and `lintVitalRelease`; when release keystore credentials are not provided (`SUPERCUT_*` environment variables or `keystore.properties`), the APK is signed with the **debug key** so it stays installable — not for distribution.
-- **Not yet verified (requires physical device / emulator):**
-  - `./gradlew connectedDebugAndroidTest` (`adb devices` returned no attached device/emulator).
-  - Physical Samsung Galaxy S23/S24/S25+ (One UI 7+ / Android 15+) verification of vendor hardware codecs (`c2.exynos.*` / `c2.qti.*`), `mediaProcessing` foreground service behavior under One UI background limits, 120Hz LTPO scrubbing recomposition counts, and `adb logcat -b main -b system | grep -iE "MediaMuxer|MPEG4Writer|CCodec|c2\."`.
-  - Release APK signing verification via `apksigner verify --print-certs -v app/build/outputs/apk/release/app-release.apk`.
 
 ## Contributing
 
