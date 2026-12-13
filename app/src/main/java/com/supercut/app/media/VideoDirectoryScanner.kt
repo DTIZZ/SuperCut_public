@@ -6,7 +6,6 @@ import android.content.Context
 import android.net.Uri
 import android.provider.DocumentsContract
 import android.provider.MediaStore
-import android.provider.OpenableColumns
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -32,7 +31,7 @@ class VideoDirectoryScanner(
 
     override suspend fun scanSiblings(currentUri: Uri, treeUri: Uri?): DirectoryPlaylist =
         withContext(ioDispatcher) {
-            val currentName = resolveDisplayName(context.contentResolver, currentUri)
+            val currentName = VideoUris.displayName(context.contentResolver, currentUri)
 
             // 1. If user granted a directory tree covering this folder, query via DocumentsContract.
             if (treeUri != null) {
@@ -47,7 +46,7 @@ class VideoDirectoryScanner(
             }
 
             // 2. file:// URIs (direct filesystem or test files)
-            if (currentUri.scheme.equals("file", ignoreCase = true)) {
+            if (VideoUris.isFile(currentUri)) {
                 val fileEntries = queryFileSiblings(currentUri)
                 if (fileEntries.isNotEmpty()) {
                     val sorted = fileEntries.sortedWith(DirectoryPlaylist.naturalNameComparator)
@@ -107,7 +106,7 @@ class VideoDirectoryScanner(
                 while (cursor.moveToNext()) {
                     val childId = if (idCol >= 0) cursor.getString(idCol) else continue
                     val mime = if (mimeCol >= 0) cursor.getString(mimeCol) else null
-                    val name = (if (nameCol >= 0) cursor.getString(nameCol) else null) ?: childId
+                    val name = SafeFileName.sanitize((if (nameCol >= 0) cursor.getString(nameCol) else null) ?: childId)
                     if (isVideoMimeOrExtension(mime, name)) {
                         val childUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, childId)
                         val size = if (sizeCol >= 0) cursor.getLong(sizeCol).coerceAtLeast(0L) else 0L
@@ -159,7 +158,7 @@ class VideoDirectoryScanner(
         resolver: ContentResolver,
         currentUri: Uri
     ): List<DirectoryVideoEntry> {
-        val mediaId = extractMediaStoreId(currentUri)
+        val mediaId = VideoUris.mediaStoreId(currentUri)
         val bucketId = resolveBucketId(resolver, currentUri, mediaId) ?: return emptyList()
 
         return try {
@@ -189,7 +188,7 @@ class VideoDirectoryScanner(
 
                 while (cursor.moveToNext()) {
                     val id = if (idCol >= 0) cursor.getLong(idCol) else continue
-                    val name = (if (nameCol >= 0) cursor.getString(nameCol) else null) ?: "video_$id"
+                    val name = SafeFileName.sanitize((if (nameCol >= 0) cursor.getString(nameCol) else null) ?: "video_$id")
                     val mime = if (mimeCol >= 0) cursor.getString(mimeCol) else null
                     if (isVideoMimeOrExtension(mime, name)) {
                         val itemUri = ContentUris.withAppendedId(
@@ -251,24 +250,6 @@ class VideoDirectoryScanner(
         }
     }
 
-    private fun extractMediaStoreId(uri: Uri): Long? {
-        if (uri.authority == "com.android.providers.media.documents") {
-            val docId = try {
-                DocumentsContract.getDocumentId(uri)
-            } catch (_: IllegalArgumentException) {
-                null
-            } ?: return null
-            val parts = docId.split(":")
-            if (parts.size == 2 && parts[0] == "video") {
-                return parts[1].toLongOrNull()
-            }
-        }
-        if (uri.authority == MediaStore.AUTHORITY) {
-            return uri.lastPathSegment?.toLongOrNull()
-        }
-        return null
-    }
-
     private fun findMatchingIndex(
         entries: List<DirectoryVideoEntry>,
         currentUri: Uri,
@@ -277,37 +258,13 @@ class VideoDirectoryScanner(
         val exactIdx = entries.indexOfFirst { it.uriString == currentUri.toString() }
         if (exactIdx >= 0) return exactIdx
 
-        val mediaId = extractMediaStoreId(currentUri)
-        if (mediaId != null) {
-            val expectedMediaUri = ContentUris.withAppendedId(
-                MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
-                mediaId
-            ).toString()
-            val mediaIdx = entries.indexOfFirst { it.uriString == expectedMediaUri }
+        val mediaUri = VideoUris.mediaStoreUriFor(currentUri)?.toString()
+        if (mediaUri != null) {
+            val mediaIdx = entries.indexOfFirst { it.uriString == mediaUri }
             if (mediaIdx >= 0) return mediaIdx
         }
 
         return entries.indexOfFirst { it.displayName == currentName }
-    }
-
-    private fun resolveDisplayName(resolver: ContentResolver, uri: Uri): String {
-        if (uri.scheme.equals("file", ignoreCase = true)) {
-            return uri.lastPathSegment ?: "video.mp4"
-        }
-        return try {
-            resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
-                if (cursor.moveToFirst()) {
-                    val col = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                    if (col >= 0) cursor.getString(col) else null
-                } else {
-                    null
-                }
-            } ?: uri.lastPathSegment ?: "video.mp4"
-        } catch (_: SecurityException) {
-            uri.lastPathSegment ?: "video.mp4"
-        } catch (_: IllegalArgumentException) {
-            uri.lastPathSegment ?: "video.mp4"
-        }
     }
 
     companion object {

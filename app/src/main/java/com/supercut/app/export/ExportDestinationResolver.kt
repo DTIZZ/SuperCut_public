@@ -11,6 +11,8 @@ import android.provider.DocumentsContract
 import android.provider.MediaStore
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.withContext
+import com.supercut.app.media.SafeFileName
+import com.supercut.app.media.VideoUris
 import java.io.File
 
 sealed interface WriteAccess {
@@ -20,6 +22,22 @@ sealed interface WriteAccess {
     /** The system has to ask the user first; launch [intentSender], then write to [uri]. */
     data class NeedsConsent(val intentSender: IntentSender, val uri: Uri) : WriteAccess
     data object Denied : WriteAccess
+}
+
+sealed interface DeleteAccess {
+    data object Deleted : DeleteAccess
+
+    /**
+     * The system has to ask the user first; launch [intentSender]. When [deletesOnApproval]
+     * is true (Android 11+) approval deletes the file; otherwise call
+     * [ExportDestinationResolver.deleteAfterConsent] with [uri] afterwards.
+     */
+    data class NeedsConsent(
+        val intentSender: IntentSender,
+        val uri: Uri,
+        val deletesOnApproval: Boolean
+    ) : DeleteAccess
+    data object Denied : DeleteAccess
 }
 
 /**
@@ -34,9 +52,9 @@ class ExportDestinationResolver(
 
     /** Checks (without truncating anything) whether the source file can be overwritten. */
     suspend fun resolveWritable(source: Uri): WriteAccess = withContext(ioDispatcher) {
-        if (source.scheme.equals("file", ignoreCase = true)) {
+        if (VideoUris.isFile(source)) {
             val file = source.path?.let { File(it) }
-            return@withContext if (file != null && file.canWrite()) {
+            return@withContext if (file != null && file.canWrite() && !VideoUris.isInsideAppStorage(context, file)) {
                 WriteAccess.Writable(source)
             } else {
                 WriteAccess.Denied
@@ -47,7 +65,7 @@ class ExportDestinationResolver(
             if (canOpenReadWrite(source)) return@withContext WriteAccess.Writable(source)
             WriteAccess.Denied
         } catch (first: SecurityException) {
-            val mediaUri = mediaStoreUriFor(source) ?: return@withContext WriteAccess.Denied
+            val mediaUri = VideoUris.mediaStoreUriFor(source) ?: return@withContext WriteAccess.Denied
             var denial: SecurityException = first
             if (mediaUri != source) {
                 try {
@@ -70,10 +88,11 @@ class ExportDestinationResolver(
      */
     suspend fun createSibling(source: Uri, treeUri: Uri?, displayName: String): Uri? =
         withContext(ioDispatcher) {
+            val safeName = SafeFileName.sanitize(displayName)
             try {
-                createInTree(source, treeUri, displayName)
-                    ?: createNextToFile(source, displayName)
-                    ?: createInMediaStore(source, displayName)
+                createInTree(source, treeUri, safeName)
+                    ?: createNextToFile(source, safeName)
+                    ?: createInMediaStore(source, safeName)
             } catch (_: Exception) {
                 null
             }
@@ -93,7 +112,7 @@ class ExportDestinationResolver(
     suspend fun deleteQuietly(uri: Uri) = withContext(ioDispatcher) {
         try {
             when {
-                uri.scheme.equals("file", ignoreCase = true) -> uri.path?.let { File(it).delete() }
+                VideoUris.isFile(uri) -> uri.path?.let { File(it).delete() }
                 DocumentsContract.isDocumentUri(context, uri) ->
                     DocumentsContract.deleteDocument(resolver, uri)
                 else -> resolver.delete(uri, null, null)
@@ -101,6 +120,101 @@ class ExportDestinationResolver(
         } catch (_: Exception) {
         }
         Unit
+    }
+
+    /**
+     * Deletes the original video [source] (only ever called after its edit was saved as a
+     * separate file, and after the user confirmed). Tries, in order: the plain file, the
+     * documents provider that handed it out (Files app / granted folder), then MediaStore,
+     * which may need the user's consent.
+     */
+    suspend fun deleteSource(source: Uri): DeleteAccess = withContext(ioDispatcher) {
+        if (VideoUris.isFile(source)) {
+            val file = source.path?.let { File(it) }
+            return@withContext if (
+                file != null && file.isFile && !VideoUris.isInsideAppStorage(context, file) && file.delete()
+            ) {
+                DeleteAccess.Deleted
+            } else {
+                DeleteAccess.Denied
+            }
+        }
+        if (!VideoUris.isContent(source)) return@withContext DeleteAccess.Denied
+
+        if (DocumentsContract.isDocumentUri(context, source)) {
+            try {
+                if (DocumentsContract.deleteDocument(resolver, source)) {
+                    return@withContext DeleteAccess.Deleted
+                }
+            } catch (_: Exception) {
+                // No delete grant or not supported by this provider: try MediaStore below.
+            }
+        }
+
+        val mediaUri = VideoUris.mediaStoreUriFor(source)
+            ?: findMediaStoreVideo(source)
+            ?: return@withContext DeleteAccess.Denied
+        try {
+            if (resolver.delete(mediaUri, null, null) > 0) return@withContext DeleteAccess.Deleted
+            deleteConsentFor(mediaUri, denial = null)
+        } catch (denial: SecurityException) {
+            deleteConsentFor(mediaUri, denial)
+        } catch (_: Exception) {
+            DeleteAccess.Denied
+        }
+    }
+
+    /** Android 10: after the user approved, the delete itself still has to be done. */
+    suspend fun deleteAfterConsent(mediaUri: Uri): Boolean = withContext(ioDispatcher) {
+        try {
+            resolver.delete(mediaUri, null, null) > 0
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun deleteConsentFor(mediaUri: Uri, denial: SecurityException?): DeleteAccess {
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val request = MediaStore.createDeleteRequest(resolver, listOf(mediaUri))
+                DeleteAccess.NeedsConsent(request.intentSender, mediaUri, deletesOnApproval = true)
+            } else if (denial is RecoverableSecurityException) {
+                DeleteAccess.NeedsConsent(
+                    denial.userAction.actionIntent.intentSender,
+                    mediaUri,
+                    deletesOnApproval = false
+                )
+            } else {
+                DeleteAccess.Denied
+            }
+        } catch (_: Exception) {
+            DeleteAccess.Denied
+        }
+    }
+
+    /** MediaStore row for a Files-app document ("primary:<folder>/<name>"), if it is indexed. */
+    private fun findMediaStoreVideo(source: Uri): Uri? {
+        if (source.authority != VideoUris.EXTERNAL_STORAGE_AUTHORITY) return null
+        return try {
+            val docId = DocumentsContract.getDocumentId(source)
+            if (!docId.startsWith("primary:")) return null
+            val path = docId.removePrefix("primary:")
+            val folder = path.substringBeforeLast('/', "")
+            val name = path.substringAfterLast('/')
+            if (folder.isEmpty() || name.isEmpty()) return null
+            val collection = MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+            resolver.query(
+                collection,
+                arrayOf(MediaStore.MediaColumns._ID),
+                "${MediaStore.MediaColumns.RELATIVE_PATH} = ? AND ${MediaStore.MediaColumns.DISPLAY_NAME} = ?",
+                arrayOf("$folder/", name),
+                null
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) ContentUris.withAppendedId(collection, cursor.getLong(0)) else null
+            }
+        } catch (_: Exception) {
+            null
+        }
     }
 
     private fun canOpenReadWrite(uri: Uri): Boolean {
@@ -139,8 +253,9 @@ class ExportDestinationResolver(
     }
 
     private fun createNextToFile(source: Uri, displayName: String): Uri? {
-        if (!source.scheme.equals("file", ignoreCase = true)) return null
-        val parent = source.path?.let { File(it).parentFile } ?: return null
+        if (!VideoUris.isFile(source)) return null
+        val parent = source.path?.let { File(it).canonicalFile.parentFile } ?: return null
+        if (VideoUris.isInsideAppStorage(context, parent)) return null
         val base = displayName.substringBeforeLast('.')
         val ext = displayName.substringAfterLast('.', "mp4")
         var candidate = File(parent, displayName)
@@ -149,6 +264,8 @@ class ExportDestinationResolver(
             candidate = File(parent, "$base ($counter).$ext")
             counter++
         }
+        // Belt and braces: the new file must sit directly in the source's folder.
+        if (candidate.canonicalFile.parentFile != parent) return null
         return if (candidate.createNewFile()) Uri.fromFile(candidate) else null
     }
 
@@ -172,7 +289,7 @@ class ExportDestinationResolver(
     private data class MediaLocation(val volume: String, val relativePath: String)
 
     private fun mediaLocationOf(source: Uri): MediaLocation? {
-        val mediaUri = mediaStoreUriFor(source)
+        val mediaUri = VideoUris.mediaStoreUriFor(source)
         if (mediaUri != null) {
             val projection = arrayOf(
                 MediaStore.MediaColumns.RELATIVE_PATH,
@@ -189,7 +306,7 @@ class ExportDestinationResolver(
         }
 
         // Files app / "Internal storage" documents: the document id is "primary:<relative path>".
-        if (source.authority == EXTERNAL_STORAGE_AUTHORITY) {
+        if (source.authority == VideoUris.EXTERNAL_STORAGE_AUTHORITY) {
             val docId = DocumentsContract.getDocumentId(source)
             if (!docId.startsWith("primary:")) return null
             val folder = docId.removePrefix("primary:").substringBeforeLast('/', "")
@@ -199,28 +316,7 @@ class ExportDestinationResolver(
         return null
     }
 
-    private fun mediaStoreUriFor(uri: Uri): Uri? {
-        if (uri.authority == MediaStore.AUTHORITY) {
-            return if (uri.lastPathSegment?.toLongOrNull() != null) uri else null
-        }
-        if (uri.authority == MEDIA_DOCUMENTS_AUTHORITY) {
-            val docId = try {
-                DocumentsContract.getDocumentId(uri)
-            } catch (_: IllegalArgumentException) {
-                return null
-            }
-            val parts = docId.split(":")
-            if (parts.size == 2 && parts[0] == "video") {
-                val id = parts[1].toLongOrNull() ?: return null
-                return ContentUris.withAppendedId(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, id)
-            }
-        }
-        return null
-    }
-
     private companion object {
         const val MP4_MIME = "video/mp4"
-        const val MEDIA_DOCUMENTS_AUTHORITY = "com.android.providers.media.documents"
-        const val EXTERNAL_STORAGE_AUTHORITY = "com.android.externalstorage.documents"
     }
 }

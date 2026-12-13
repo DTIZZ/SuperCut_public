@@ -29,4 +29,10 @@ class ExportNamingTest {
         assertFalse(ExportNaming.canReplaceInPlace("clip"))
         assertFalse(ExportNaming.canReplaceInPlace(null))
     }
+
+    @Test
+    fun `edited name never contains a path separator`() {
+        assertEquals("a_.._.._evil_edited.mp4", ExportNaming.editedName("a/../../evil.mp4"))
+        assertEquals("video_edited.mp4", ExportNaming.editedName(".."))
+    }
 }

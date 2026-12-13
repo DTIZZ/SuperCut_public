@@ -1,5 +1,6 @@
 package com.supercut.app.export
 
+import com.supercut.app.media.SafeFileName
 import java.util.Locale
 
 /** Where the user asked the exported video to go. */
@@ -23,6 +24,15 @@ sealed interface ExportOutcome {
     data class Failed(val message: String) : ExportOutcome
 }
 
+/** Result of deleting the original after the edit was saved as a new file. */
+sealed interface DeleteOutcome {
+    data object Deleted : DeleteOutcome
+
+    /** The user said no to the system "allow SuperCut to delete?" prompt. */
+    data object Declined : DeleteOutcome
+    data class Failed(val message: String) : DeleteOutcome
+}
+
 /** Pure naming rules for exported files (JVM-testable). */
 object ExportNaming {
     const val EDITED_SUFFIX = "_edited"
@@ -33,9 +43,10 @@ object ExportNaming {
     /** `clip.mov` -> `clip_edited.mp4`; an already-edited name is not suffixed twice. */
     fun editedName(sourceDisplayName: String?): String {
         val base = sourceDisplayName
+            ?.let { SafeFileName.sanitize(it) }
             ?.substringBeforeLast('.')
             ?.takeIf { it.isNotBlank() }
-            ?: "video"
+            ?: SafeFileName.FALLBACK
         val withSuffix = if (base.endsWith(EDITED_SUFFIX)) base else base + EDITED_SUFFIX
         return "$withSuffix.mp4"
     }

@@ -12,9 +12,9 @@ import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
 import com.supercut.app.R
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.asSharedFlow
 
 /**
  * Foreground service keeping long exports alive under One UI 7+ background limits.
@@ -32,7 +32,7 @@ class ExportForegroundService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_CANCEL -> {
-                _cancelRequested.value = true
+                _cancelRequests.tryEmit(Unit)
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
                 return START_NOT_STICKY
@@ -44,7 +44,6 @@ class ExportForegroundService : Service() {
                 manager?.notify(NOTIFICATION_ID, notification)
             }
             else -> {
-                _cancelRequested.value = false
                 val notification = buildNotification(0)
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
                     startForeground(
@@ -105,8 +104,12 @@ class ExportForegroundService : Service() {
         private const val ACTION_CANCEL = "com.supercut.app.export.CANCEL"
         private const val EXTRA_PROGRESS_PCT = "progress_pct"
 
-        private val _cancelRequested = MutableStateFlow(false)
-        val cancelRequested: StateFlow<Boolean> = _cancelRequested.asStateFlow()
+        /**
+         * One event per tap on the notification's Cancel action. A SharedFlow without replay,
+         * so a recreated Activity doesn't see an old cancel and cancel the next export.
+         */
+        private val _cancelRequests = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
+        val cancelRequests: SharedFlow<Unit> = _cancelRequests.asSharedFlow()
 
         fun start(context: Context) {
             val intent = Intent(context, ExportForegroundService::class.java).apply {

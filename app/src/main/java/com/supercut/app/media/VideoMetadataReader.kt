@@ -6,9 +6,10 @@ import android.media.MediaFormat
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
-import android.provider.OpenableColumns
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.withContext
+import java.io.IOException
 
 interface MetadataReader {
     suspend fun read(uri: Uri): Result<VideoMetadata>
@@ -105,7 +106,8 @@ class VideoMetadataReader(
                 ?.let { ((it % 360) + 360) % 360 }
                 ?: 0
 
-            val displayName = resolveDisplayName(uri)
+            val displayName = VideoUris.displayName(context.contentResolver, uri)
+            val sizeBytes = VideoUris.sizeBytes(context.contentResolver, uri)
 
             Result.success(
                 VideoMetadata(
@@ -119,15 +121,18 @@ class VideoMetadataReader(
                     hasVideoTrack = true,
                     hasAudioTrack = hasAudio,
                     frameRate = frameRate,
-                    isHdr = isHdr
+                    isHdr = isHdr,
+                    sizeBytes = sizeBytes
                 )
             )
-        } catch (se: SecurityException) {
-            Result.failure(se)
-        } catch (iae: IllegalArgumentException) {
-            Result.failure(iae)
-        } catch (re: RuntimeException) {
-            Result.failure(re)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: IOException) {
+            // MediaExtractor throws this checked exception for unreadable or corrupt files;
+            // it used to escape and crash the app.
+            Result.failure(IOException(UNREADABLE_MESSAGE, e))
+        } catch (e: Exception) {
+            Result.failure(e)
         } finally {
             try {
                 extractor.release()
@@ -140,27 +145,8 @@ class VideoMetadataReader(
         }
     }
 
-    private fun resolveDisplayName(uri: Uri): String {
-        if (uri.scheme.equals("file", ignoreCase = true)) {
-            return uri.lastPathSegment ?: "video.mp4"
-        }
-        return try {
-            context.contentResolver.query(
-                uri,
-                arrayOf(OpenableColumns.DISPLAY_NAME),
-                null,
-                null,
-                null
-            )?.use { cursor ->
-                if (cursor.moveToFirst()) {
-                    val col = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                    if (col >= 0) cursor.getString(col) else null
-                } else null
-            } ?: uri.lastPathSegment ?: "video.mp4"
-        } catch (_: SecurityException) {
-            uri.lastPathSegment ?: "video.mp4"
-        } catch (_: IllegalArgumentException) {
-            uri.lastPathSegment ?: "video.mp4"
-        }
+    private companion object {
+        const val UNREADABLE_MESSAGE =
+            "Can't read this video. It may be damaged, or SuperCut wasn't given access to it."
     }
 }

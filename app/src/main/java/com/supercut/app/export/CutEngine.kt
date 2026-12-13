@@ -9,6 +9,17 @@ enum class ExportMode {
     PRECISE_REENCODE
 }
 
+/** What an export is doing right now. */
+enum class ExportPhase {
+    /** Cutting/encoding into a temp file. Can be cancelled. */
+    ENCODING,
+
+    /** Copying the finished file to its destination. Must not be interrupted. */
+    WRITING
+}
+
+data class ExportProgress(val fraction: Float, val phase: ExportPhase)
+
 data class ExportRequest(
     val sourceUri: Uri,
     val keptSegments: List<TimeRangeUs>,

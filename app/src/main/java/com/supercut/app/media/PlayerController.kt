@@ -5,7 +5,6 @@ import android.net.Uri
 import android.os.SystemClock
 import androidx.annotation.OptIn
 import androidx.media3.common.MediaItem
-import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.SeekParameters
@@ -14,44 +13,47 @@ import androidx.media3.exoplayer.SeekParameters
  * Manages the single [ExoPlayer] instance for the editor, enforcing:
  * - ~20/sec seek throttling during timeline scrubbing
  * - [SeekParameters.CLOSEST_SYNC] while dragging -> [SeekParameters.EXACT] on release
- * - Clean release on teardown (no leaked instances across configuration changes)
+ * - Clean release on teardown
+ *
+ * Owned by the editor ViewModel (not the Activity), so it survives configuration changes and
+ * is released exactly once, when the ViewModel is cleared.
  */
 @OptIn(UnstableApi::class)
-class PlayerController(context: Context) {
+class PlayerController(context: Context) : PlayerBridge {
 
-    val player: ExoPlayer = ExoPlayer.Builder(context.applicationContext).build()
+    override val player: ExoPlayer = ExoPlayer.Builder(context.applicationContext).build()
 
     private var lastScrubSeekElapsedMs: Long = 0L
 
-    fun load(uri: Uri) {
+    override fun load(uriString: String) {
         player.stop()
         player.clearMediaItems()
         player.setSeekParameters(SeekParameters.EXACT)
-        player.setMediaItem(MediaItem.fromUri(uri))
+        player.setMediaItem(MediaItem.fromUri(Uri.parse(uriString)))
         player.prepare()
         player.playWhenReady = false
     }
 
     /** Stops playback and closes the current file so it can be overwritten. */
-    fun unload() {
+    override fun unload() {
         player.stop()
         player.clearMediaItems()
     }
 
-    fun play() {
+    override fun play() {
         player.setSeekParameters(SeekParameters.EXACT)
         player.play()
     }
 
-    fun pause() {
+    override fun pause() {
         player.pause()
     }
 
-    fun togglePlayPause() {
+    override fun togglePlayPause() {
         if (player.isPlaying) pause() else play()
     }
 
-    fun seekScrubbing(positionUs: Long) {
+    override fun seekScrubbing(positionUs: Long) {
         val now = SystemClock.elapsedRealtime()
         if (now - lastScrubSeekElapsedMs < MIN_SCRUB_SEEK_INTERVAL_MS) return
         lastScrubSeekElapsedMs = now
@@ -59,23 +61,17 @@ class PlayerController(context: Context) {
         player.seekTo((positionUs.coerceAtLeast(0L)) / 1_000L)
     }
 
-    fun seekExact(positionUs: Long) {
+    override fun seekExact(positionUs: Long) {
         player.setSeekParameters(SeekParameters.EXACT)
         player.seekTo((positionUs.coerceAtLeast(0L)) / 1_000L)
     }
 
-    fun currentPositionUs(): Long =
+    override fun isPlaying(): Boolean = player.isPlaying
+
+    override fun currentPositionUs(): Long =
         player.currentPosition.coerceAtLeast(0L) * 1_000L
 
-    fun addListener(listener: Player.Listener) {
-        player.addListener(listener)
-    }
-
-    fun removeListener(listener: Player.Listener) {
-        player.removeListener(listener)
-    }
-
-    fun release() {
+    override fun release() {
         player.release()
     }
 

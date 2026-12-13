@@ -16,7 +16,9 @@ data class VideoMetadata(
     val hasVideoTrack: Boolean,
     val hasAudioTrack: Boolean,
     val frameRate: Float?,
-    val isHdr: Boolean
+    val isHdr: Boolean,
+    /** Size of the file on disk, or null when it can't be found out. */
+    val sizeBytes: Long? = null
 )
 
 sealed interface MediaLoadError {

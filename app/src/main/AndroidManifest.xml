@@ -39,11 +39,15 @@
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
+                <!-- content:// only: file:// paths from other apps are refused -->
+                <data android:scheme="content" />
                 <data android:mimeType="video/*" />
             </intent-filter>
             <intent-filter>
                 <action android:name="android.intent.action.EDIT" />
                 <category android:name="android.intent.category.DEFAULT" />
+                <!-- content:// only: file:// paths from other apps are refused -->
+                <data android:scheme="content" />
                 <data android:mimeType="video/*" />
             </intent-filter>
         </activity>

@@ -30,6 +30,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Redo
 import androidx.compose.material.icons.automirrored.filled.Undo
 import androidx.compose.material.icons.filled.ContentCut
+import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
@@ -38,6 +39,7 @@ import androidx.compose.material.icons.filled.SkipPrevious
 import androidx.compose.material.icons.filled.VideoFile
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
@@ -56,6 +58,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
@@ -66,17 +69,17 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
-import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.common.Player
 import androidx.media3.ui.PlayerView
 import com.supercut.app.export.ExportMode
+import com.supercut.app.media.FileSizes
 import com.supercut.app.timeline.TimelineMath
 import java.util.Locale
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun EditorScreen(
     uiState: EditorUiState,
-    player: ExoPlayer?,
+    player: Player?,
     onEvent: (EditorEvent) -> Unit,
     onPickVideo: () -> Unit,
     onPickFolder: () -> Unit,
@@ -105,240 +108,29 @@ fun EditorScreen(
                 onPickVideo = onPickVideo,
                 onPickFolder = onPickFolder
             )
-
-            // Video preview area
-            Box(
+            VideoPreview(
+                player = player.takeIf { uiState.video != null },
+                isLoading = uiState.isLoading,
                 modifier = Modifier
                     .fillMaxWidth()
                     .weight(1f)
-                    .background(Color.Black, RoundedCornerShape(8.dp)),
-                contentAlignment = Alignment.Center
-            ) {
-                if (player != null && uiState.video != null) {
-                    AndroidView(
-                        factory = { ctx ->
-                            PlayerView(ctx).apply {
-                                useController = false
-                                this.player = player
-                            }
-                        },
-                        update = { view ->
-                            if (view.player !== player) {
-                                view.player = player
-                            }
-                        },
-                        modifier = Modifier.fillMaxSize()
-                    )
-                } else {
-                    Text(
-                        text = "Open a video or folder to begin",
-                        style = MaterialTheme.typography.bodyLarge,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-
-                if (uiState.isLoading) {
-                    CircularProgressIndicator()
-                }
-            }
-
-            // Timecode & kept duration summary
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    text = formatUs(uiState.playheadUs),
-                    style = MaterialTheme.typography.labelLarge
-                )
-                Text(
-                    text = "Kept: ${formatUs(uiState.edl.keptDurationUs)} / ${formatUs(uiState.edl.durationUs)}",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.secondary
-                )
-            }
-
-            // Timeline strip
+            )
+            TimecodeSummary(uiState)
+            FileSizeInfo(uiState)
             TimelineStrip(
                 uiState = uiState,
                 onScrubStart = { onEvent(EditorEvent.ScrubStart) },
                 onScrubTo = { us -> onEvent(EditorEvent.ScrubTo(us)) },
                 onScrubEnd = { us -> onEvent(EditorEvent.ScrubEnd(us)) }
             )
-
-            // Transport + Edit controls (FlowRow so 1.5x/2.0x font scale wraps cleanly without clipping)
-            FlowRow(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                IconButton(
-                    onClick = { onEvent(EditorEvent.TogglePlayPause) },
-                    enabled = uiState.video != null && !uiState.isExporting
-                ) {
-                    Icon(
-                        imageVector = if (uiState.isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
-                        contentDescription = if (uiState.isPlaying) "Pause" else "Play"
-                    )
-                }
-
-                OutlinedButton(
-                    onClick = { onEvent(EditorEvent.SetMarkIn(uiState.playheadUs)) },
-                    enabled = uiState.video != null && !uiState.isExporting
-                ) {
-                    Text(
-                        text = if (uiState.markInUs != null) {
-                            "Start: ${formatUs(uiState.markInUs)}"
-                        } else {
-                            "Cut start"
-                        }
-                    )
-                }
-
-                Button(
-                    onClick = { onEvent(EditorEvent.CutMarkInToPlayhead) },
-                    enabled = uiState.markInUs != null && !uiState.isExporting
-                ) {
-                    Icon(Icons.Default.ContentCut, contentDescription = null)
-                    Spacer(Modifier.width(4.dp))
-                    Text("Cut end")
-                }
-
-                IconButton(
-                    onClick = { onEvent(EditorEvent.Undo) },
-                    enabled = uiState.canUndo && !uiState.isExporting
-                ) {
-                    Icon(Icons.AutoMirrored.Filled.Undo, contentDescription = "Undo")
-                }
-
-                IconButton(
-                    onClick = { onEvent(EditorEvent.Redo) },
-                    enabled = uiState.canRedo && !uiState.isExporting
-                ) {
-                    Icon(Icons.AutoMirrored.Filled.Redo, contentDescription = "Redo")
-                }
-            }
-
-            // How to cut, and the cuts made so far (each can be removed individually)
+            EditControls(uiState, onEvent)
             if (uiState.video != null && !uiState.isExporting) {
-                val cuts = uiState.edl.normalizedCuts
-                Text(
-                    text = when {
-                        uiState.markInUs != null ->
-                            "Now move to where the unwanted part ends and tap Cut end."
-                        cuts.isEmpty() ->
-                            "To remove a part: move to where it starts, tap Cut start, " +
-                                "move to where it ends, tap Cut end. Repeat for as many cuts as you like."
-                        else ->
-                            "${cuts.size} ${if (cuts.size == 1) "cut" else "cuts"} so far. " +
-                                "Tap Cut start to add another, or Export when done."
-                    },
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-
-                if (cuts.isNotEmpty()) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        cuts.forEachIndexed { index, cut ->
-                            InputChip(
-                                selected = false,
-                                onClick = {
-                                    onEvent(EditorEvent.ScrubStart)
-                                    onEvent(EditorEvent.ScrubTo(cut.startUs))
-                                    onEvent(EditorEvent.ScrubEnd(cut.startUs))
-                                },
-                                label = {
-                                    Text("${index + 1}: ${formatUs(cut.startUs)} – ${formatUs(cut.endUs)}")
-                                },
-                                trailingIcon = {
-                                    IconButton(
-                                        onClick = { onEvent(EditorEvent.RemoveCutAt(index)) },
-                                        modifier = Modifier.size(24.dp)
-                                    ) {
-                                        Icon(
-                                            Icons.Default.Close,
-                                            contentDescription = "Remove cut ${index + 1}",
-                                            modifier = Modifier.size(16.dp)
-                                        )
-                                    }
-                                }
-                            )
-                        }
-                    }
-                }
+                CutList(uiState, onEvent)
             }
-
-            // Export mode & Export action
-            FlowRow(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                FilterChip(
-                    selected = uiState.exportMode == ExportMode.FAST_STREAM_COPY,
-                    onClick = { onEvent(EditorEvent.SetExportMode(ExportMode.FAST_STREAM_COPY)) },
-                    label = { Text("Fast (Copy)") },
-                    enabled = !uiState.isExporting
-                )
-                FilterChip(
-                    selected = uiState.exportMode == ExportMode.PRECISE_REENCODE,
-                    onClick = { onEvent(EditorEvent.SetExportMode(ExportMode.PRECISE_REENCODE)) },
-                    label = { Text("Precise") },
-                    enabled = !uiState.isExporting
-                )
-
-                Spacer(Modifier.weight(1f))
-
-                if (uiState.isExporting) {
-                    OutlinedButton(
-                        onClick = { onEvent(EditorEvent.CancelExport) },
-                        enabled = !uiState.isFinalizingExport
-                    ) {
-                        Text(
-                            if (uiState.isFinalizingExport) {
-                                "Saving…"
-                            } else {
-                                "Cancel (${(uiState.exportProgress * 100).toInt()}%)"
-                            }
-                        )
-                    }
-                } else {
-                    Button(
-                        onClick = { onEvent(EditorEvent.RequestExport) },
-                        enabled = uiState.canExport
-                    ) {
-                        Text("Export")
-                    }
-                }
-            }
-
-            if (uiState.isExporting) {
-                LinearProgressIndicator(
-                    progress = { uiState.exportProgress },
-                    modifier = Modifier.fillMaxWidth()
-                )
-            }
-
-            uiState.statusMessage?.let { msg ->
-                Text(
-                    text = msg,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.secondary
-                )
-            }
-
-            uiState.errorMessage?.let { err ->
-                Text(
-                    text = err,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.error
-                )
+            ExportBar(uiState, onEvent)
+            Messages(uiState)
+            uiState.originalAfterSave?.let { original ->
+                if (!uiState.isExporting) DeleteOriginalOffer(original, uiState, onEvent)
             }
         }
     }
@@ -361,27 +153,384 @@ fun EditorScreen(
         )
     }
 
-    if (uiState.pendingNavigationTarget != null) {
-        AlertDialog(
-            onDismissRequest = { onEvent(EditorEvent.DismissDiscardNavigation) },
-            title = { Text("Discard unsaved cuts?") },
-            text = {
-                Text(
-                    "Switching to \"${uiState.pendingNavigationTarget.displayName}\" will discard the current cuts."
-                )
-            },
-            confirmButton = {
-                TextButton(onClick = { onEvent(EditorEvent.ConfirmDiscardAndNavigate) }) {
-                    Text("Switch")
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { onEvent(EditorEvent.DismissDiscardNavigation) }) {
-                    Text("Cancel")
-                }
-            }
+    uiState.pendingNavigationTarget?.let { target ->
+        DiscardCutsDialog(targetName = target.displayName, onEvent = onEvent)
+    }
+
+    val original = uiState.originalAfterSave
+    if (uiState.isDeleteOriginalDialogVisible && original != null) {
+        DeleteOriginalDialog(
+            originalName = original.displayName,
+            savedName = uiState.video?.displayName ?: "the edited copy",
+            onEvent = onEvent
         )
     }
+}
+
+/** Shown under "Saved as …" while the edited copy is open and the original is still on disk. */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun DeleteOriginalOffer(
+    original: OriginalVideo,
+    uiState: EditorUiState,
+    onEvent: (EditorEvent) -> Unit
+) {
+    FlowRow(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        Text(
+            text = "Original \"${original.displayName}\" is still there.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.align(Alignment.CenterVertically)
+        )
+        OutlinedButton(
+            onClick = { onEvent(EditorEvent.RequestDeleteOriginal) },
+            enabled = uiState.canDeleteOriginal,
+            colors = ButtonDefaults.outlinedButtonColors(
+                contentColor = MaterialTheme.colorScheme.error
+            )
+        ) {
+            if (uiState.isDeletingOriginal) {
+                CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+            } else {
+                Icon(Icons.Default.Delete, contentDescription = null)
+            }
+            Spacer(Modifier.width(4.dp))
+            Text("Delete original")
+        }
+        TextButton(
+            onClick = { onEvent(EditorEvent.KeepOriginal) },
+            enabled = !uiState.isDeletingOriginal
+        ) {
+            Text("Keep")
+        }
+    }
+}
+
+@Composable
+private fun DeleteOriginalDialog(
+    originalName: String,
+    savedName: String,
+    onEvent: (EditorEvent) -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = { onEvent(EditorEvent.DismissDeleteOriginalDialog) },
+        title = { Text("Delete the original?") },
+        text = {
+            Text(
+                "\"$originalName\" will be permanently deleted. " +
+                    "Your edited video, \"$savedName\", is kept."
+            )
+        },
+        confirmButton = {
+            TextButton(
+                onClick = { onEvent(EditorEvent.ConfirmDeleteOriginal) },
+                colors = ButtonDefaults.textButtonColors(
+                    contentColor = MaterialTheme.colorScheme.error
+                )
+            ) {
+                Text("Delete")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = { onEvent(EditorEvent.DismissDeleteOriginalDialog) }) {
+                Text("Cancel")
+            }
+        }
+    )
+}
+
+@Composable
+private fun VideoPreview(player: Player?, isLoading: Boolean, modifier: Modifier = Modifier) {
+    Box(
+        modifier = modifier.background(Color.Black, RoundedCornerShape(8.dp)),
+        contentAlignment = Alignment.Center
+    ) {
+        if (player != null) {
+            AndroidView(
+                factory = { ctx ->
+                    PlayerView(ctx).apply {
+                        useController = false
+                        this.player = player
+                    }
+                },
+                update = { view ->
+                    if (view.player !== player) view.player = player
+                },
+                onRelease = { view -> view.player = null },
+                modifier = Modifier.fillMaxSize()
+            )
+        } else {
+            Text(
+                text = "Open a video or folder to begin",
+                style = MaterialTheme.typography.bodyLarge,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+
+        if (isLoading) {
+            CircularProgressIndicator()
+        }
+    }
+}
+
+@Composable
+private fun TimecodeSummary(uiState: EditorUiState) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            text = formatUs(uiState.playheadUs),
+            style = MaterialTheme.typography.labelLarge
+        )
+        Text(
+            text = "Kept: ${formatUs(uiState.edl.keptDurationUs)} / ${formatUs(uiState.edl.durationUs)}",
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.secondary
+        )
+    }
+}
+
+/**
+ * The open file's size, a rough size after the current cuts (fast mode only), and, while the
+ * result of an export is open, how much bigger or smaller it is than the video it came from.
+ */
+@Composable
+private fun FileSizeInfo(uiState: EditorUiState) {
+    val size = uiState.video?.sizeBytes
+    val change = uiState.exportSizeChange
+    if (size == null && change == null) return
+    Column(modifier = Modifier.fillMaxWidth()) {
+        if (size != null) {
+            val estimate = uiState.estimatedExportBytes
+            Text(
+                text = buildString {
+                    append("File size: ").append(FileSizes.format(size))
+                    if (estimate != null) {
+                        append("  \u2192  about ").append(FileSizes.format(estimate)).append(" after cuts")
+                    }
+                },
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+        if (change != null) {
+            val smaller = change.afterBytes <= change.beforeBytes
+            Text(
+                text = "Export: ${FileSizes.format(change.beforeBytes)} \u2192 " +
+                    "${FileSizes.format(change.afterBytes)}, " +
+                    FileSizes.describeChange(change.beforeBytes, change.afterBytes),
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.SemiBold,
+                color = if (smaller) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.tertiary
+            )
+        }
+    }
+}
+
+/** Play/pause, Cut start / Cut end and undo/redo. FlowRow so large font scales wrap. */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun EditControls(uiState: EditorUiState, onEvent: (EditorEvent) -> Unit) {
+    val editable = !uiState.isExporting
+    FlowRow(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        IconButton(
+            onClick = { onEvent(EditorEvent.TogglePlayPause) },
+            enabled = uiState.video != null && editable
+        ) {
+            Icon(
+                imageVector = if (uiState.isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
+                contentDescription = if (uiState.isPlaying) "Pause" else "Play"
+            )
+        }
+
+        OutlinedButton(
+            onClick = { onEvent(EditorEvent.SetMarkIn(uiState.playheadUs)) },
+            enabled = uiState.video != null && editable
+        ) {
+            Text(
+                text = uiState.markInUs?.let { "Start: ${formatUs(it)}" } ?: "Cut start"
+            )
+        }
+
+        Button(
+            onClick = { onEvent(EditorEvent.CutMarkInToPlayhead) },
+            enabled = uiState.markInUs != null && editable
+        ) {
+            Icon(Icons.Default.ContentCut, contentDescription = null)
+            Spacer(Modifier.width(4.dp))
+            Text("Cut end")
+        }
+
+        IconButton(
+            onClick = { onEvent(EditorEvent.Undo) },
+            enabled = uiState.canUndo && editable
+        ) {
+            Icon(Icons.AutoMirrored.Filled.Undo, contentDescription = "Undo")
+        }
+
+        IconButton(
+            onClick = { onEvent(EditorEvent.Redo) },
+            enabled = uiState.canRedo && editable
+        ) {
+            Icon(Icons.AutoMirrored.Filled.Redo, contentDescription = "Redo")
+        }
+    }
+}
+
+/** How to cut, and the cuts made so far (each can be removed individually). */
+@Composable
+private fun CutList(uiState: EditorUiState, onEvent: (EditorEvent) -> Unit) {
+    val cuts = uiState.edl.normalizedCuts
+    Text(
+        text = when {
+            uiState.markInUs != null ->
+                "Now move to where the unwanted part ends and tap Cut end."
+            cuts.isEmpty() ->
+                "To remove a part: move to where it starts, tap Cut start, " +
+                    "move to where it ends, tap Cut end. Repeat for as many cuts as you like."
+            else ->
+                "${cuts.size} ${if (cuts.size == 1) "cut" else "cuts"} so far. " +
+                    "Tap Cut start to add another, or Export when done."
+        },
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant
+    )
+
+    if (cuts.isEmpty()) return
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .horizontalScroll(rememberScrollState()),
+        horizontalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        cuts.forEachIndexed { index, cut ->
+            InputChip(
+                selected = false,
+                onClick = {
+                    onEvent(EditorEvent.ScrubStart)
+                    onEvent(EditorEvent.ScrubTo(cut.startUs))
+                    onEvent(EditorEvent.ScrubEnd(cut.startUs))
+                },
+                label = {
+                    Text("${index + 1}: ${formatUs(cut.startUs)} – ${formatUs(cut.endUs)}")
+                },
+                trailingIcon = {
+                    IconButton(
+                        onClick = { onEvent(EditorEvent.RemoveCutAt(index)) },
+                        modifier = Modifier.size(24.dp)
+                    ) {
+                        Icon(
+                            Icons.Default.Close,
+                            contentDescription = "Remove cut ${index + 1}",
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                }
+            )
+        }
+    }
+}
+
+/** Export mode chips, Export / Cancel button and the progress bar. */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun ExportBar(uiState: EditorUiState, onEvent: (EditorEvent) -> Unit) {
+    FlowRow(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        FilterChip(
+            selected = uiState.exportMode == ExportMode.FAST_STREAM_COPY,
+            onClick = { onEvent(EditorEvent.SetExportMode(ExportMode.FAST_STREAM_COPY)) },
+            label = { Text("Fast (Copy)") },
+            enabled = !uiState.isExporting
+        )
+        FilterChip(
+            selected = uiState.exportMode == ExportMode.PRECISE_REENCODE,
+            onClick = { onEvent(EditorEvent.SetExportMode(ExportMode.PRECISE_REENCODE)) },
+            label = { Text("Precise") },
+            enabled = !uiState.isExporting
+        )
+
+        Spacer(Modifier.weight(1f))
+
+        if (uiState.isExporting) {
+            OutlinedButton(
+                onClick = { onEvent(EditorEvent.CancelExport) },
+                enabled = !uiState.isFinalizingExport
+            ) {
+                Text(
+                    if (uiState.isFinalizingExport) {
+                        "Saving…"
+                    } else {
+                        "Cancel (${(uiState.exportProgress * 100).toInt()}%)"
+                    }
+                )
+            }
+        } else {
+            Button(
+                onClick = { onEvent(EditorEvent.RequestExport) },
+                enabled = uiState.canExport
+            ) {
+                Text("Export")
+            }
+        }
+    }
+
+    if (uiState.isExporting) {
+        LinearProgressIndicator(
+            progress = { uiState.exportProgress },
+            modifier = Modifier.fillMaxWidth()
+        )
+    }
+}
+
+@Composable
+private fun Messages(uiState: EditorUiState) {
+    uiState.statusMessage?.let { msg ->
+        Text(
+            text = msg,
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.secondary
+        )
+    }
+    uiState.errorMessage?.let { err ->
+        Text(
+            text = err,
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.error
+        )
+    }
+}
+
+@Composable
+private fun DiscardCutsDialog(targetName: String, onEvent: (EditorEvent) -> Unit) {
+    AlertDialog(
+        onDismissRequest = { onEvent(EditorEvent.DismissDiscardNavigation) },
+        title = { Text("Discard unsaved cuts?") },
+        text = { Text("Switching to \"$targetName\" will discard the current cuts.") },
+        confirmButton = {
+            TextButton(onClick = { onEvent(EditorEvent.ConfirmDiscardAndNavigate) }) {
+                Text("Switch")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = { onEvent(EditorEvent.DismissDiscardNavigation) }) {
+                Text("Cancel")
+            }
+        }
+    )
 }
 
 @Composable

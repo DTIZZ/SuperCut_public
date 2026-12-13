@@ -6,7 +6,7 @@ analytics, no accounts.
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-- **Package:** `com.supercut.app` · **Version:** 1.1.1
+- **Package:** `com.supercut.app` · **Version:** 1.3.0
 - **Requires:** Android 10+ (`minSdk 29`, `targetSdk 35`); tuned for Samsung Galaxy
   flagships on One UI 7+ / Android 15+.
 - **Time model:** microseconds everywhere, half-open intervals `[startUs, endUs)`.
@@ -23,6 +23,11 @@ analytics, no accounts.
 - **Export choices.** Save as `<name>_edited.mp4` next to the original, replace the original
   (MP4/M4V), or pick a name and location. The editor then reopens the exported file so you
   can keep cutting.
+- **Delete the original** after *Save as new file*, with a confirmation (and Android's own
+  prompt for gallery videos).
+- **Replace keeps the original's date**, so a replaced video stays in its place in the gallery.
+- **File sizes.** The editor shows the open file's size, an estimate of the export size in
+  Fast mode, and the size change after an export.
 - **Previous / Next video** in the same folder, with a prompt if you have unsaved cuts.
 - **Exports survive backgrounding** via a `mediaProcessing` foreground service with progress
   and cancel.
@@ -82,13 +87,15 @@ first if you switch keys.
 - `media/`:
   - `VideoMetadataReader`: Defensive `MediaExtractor` + `MediaMetadataRetriever` metadata extraction.
   - `DirectoryPlaylist` & `VideoDirectoryScanner`: Directory sibling discovery and Next/Previous navigation across `DocumentsContract` tree URIs, `MediaStore.Video.Media` buckets, and `file://` directories with natural filename sorting and graceful fallback on restricted grants (Knox / Secure Folder).
-  - `PlayerController`: Single Media3 `ExoPlayer` wrapper with ~20/sec scrub throttling (`CLOSEST_SYNC` while dragging, `EXACT` on release).
-- `timeline/`: Pure px↔µs `TimelineMath` and byte-bounded `ThumbnailLoader`.
+  - `PlayerController`: the `PlayerBridge` implementation; a single Media3 `ExoPlayer` owned by the ViewModel (survives screen recreation), with ~20/sec scrub throttling (`CLOSEST_SYNC` while dragging, `EXACT` on release).
+  - `VideoUris` / `SafeFileName`: shared URI classification (file, MediaStore, Media/Files documents) and cleaning of untrusted display names.
+- `timeline/`: Pure px↔µs `TimelineMath`.
 - `export/`:
   - `FastCutEngine`: Stream-copy remuxing preserving Fast Mode invariants (forward sync-frame snap, exact segment end, audio aligned to snapped video start, natural decode order preserved).
   - `PreciseCutEngine`: Media3 `Transformer` frame-accurate re-encode.
-  - `VideoExportManager`: App-cache temp file → independent `MediaExtractor` validation → SAF destination write (cancellation deletes temp file without touching destination).
-  - `ExportTarget` / `ExportDestinationResolver`: the Export dialog offers **Save as new file** (`<name>_edited.mp4` created in the source folder via the granted tree, MediaStore, or the filesystem; falls back to the system picker when the folder is not writable), **Replace existing file** (MP4 sources only; MediaStore files ask for system write consent), or **Choose name and location**. After a successful export the editor reopens the result so cutting can continue.
+  - `VideoExportManager`: App-cache temp file → independent `MediaExtractor` validation (readable video; audio kept, all tracks when replacing) → truncating, synced, size-checked destination write; when replacing, `Mp4Timestamps` carries the original's creation date into the export (cancellation deletes temp file without touching destination).
+  - `ExportTarget` / `ExportDestinationResolver`: the Export dialog offers **Save as new file** (`<name>_edited.mp4` created in the source folder via the granted tree, MediaStore, or the filesystem; falls back to the system picker when the folder is not writable), **Replace existing file** (MP4 sources only; MediaStore files ask for system write consent), or **Choose name and location**. After a successful export the editor reopens the result so cutting can continue. After a save to a new file, a **Delete original** button (with confirmation, and the system delete prompt for MediaStore videos) can remove the source.
+  - `DefaultExportCoordinator`: settles the destination (asking for write consent through the app-wide `ConsentGate`), runs the export under the foreground service, then publishes or cleans up.
   - `ExportForegroundService`: `mediaProcessing` foreground service with progress notification and cancel action.
 - `session/`: Pure Kotlin `SessionCodec` and `SharedPreferences`-backed `SessionStore` for process-death restoration.
 - `ui/`: Single `EditorViewModel` + immutable `EditorUiState` + Compose `EditorScreen` with `WindowInsets.safeDrawing`, 1.5×/2.0× font-scale wrapping, and Next/Previous directory navigation controls with unsaved-cuts confirmation.

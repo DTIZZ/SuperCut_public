@@ -3,16 +3,21 @@ package com.supercut.app.ui
 import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import androidx.media3.common.Player
 import com.supercut.app.edl.EdlHistory
 import com.supercut.app.edl.EdlState
 import com.supercut.app.edl.TimeRangeUs
+import com.supercut.app.export.DeleteOutcome
+import com.supercut.app.export.ExportCoordinator
 import com.supercut.app.export.ExportMode
 import com.supercut.app.export.ExportOutcome
+import com.supercut.app.export.ExportPhase
 import com.supercut.app.export.ExportTarget
 import com.supercut.app.media.DirectoryPlaylist
 import com.supercut.app.media.DirectoryScanner
 import com.supercut.app.media.DirectoryVideoEntry
 import com.supercut.app.media.MetadataReader
+import com.supercut.app.media.PlayerBridge
 import com.supercut.app.session.SessionRepository
 import com.supercut.app.session.SessionSnapshot
 import com.supercut.app.timeline.TimelineMath
@@ -24,37 +29,14 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
-interface PlayerBridge {
-    fun load(uriString: String)
-    /** Stops playback and lets go of the current file (it is about to be overwritten). */
-    fun unload()
-    fun play()
-    fun pause()
-    fun togglePlayPause()
-    fun seekScrubbing(positionUs: Long)
-    fun seekExact(positionUs: Long)
-    fun isPlaying(): Boolean
-    fun currentPositionUs(): Long
-}
-
-interface ExportCoordinator {
-    suspend fun export(
-        sourceUriString: String,
-        treeUriString: String?,
-        sourceDisplayName: String,
-        target: ExportTarget,
-        keptSegments: List<TimeRangeUs>,
-        rotationDegrees: Int,
-        mode: ExportMode,
-        onProgress: (Float) -> Unit
-    ): ExportOutcome
-}
-
 /**
  * Single source of truth for the SuperCut editor UI.
  *
  * Constructor-injected with explicit [CoroutineDispatcher]s so it is Hilt-ready
  * and fully testable on JVM with `StandardTestDispatcher`.
+ *
+ * Owns [playerBridge]: the player lives as long as this ViewModel (across Activity
+ * recreation) and is released in [onCleared].
  */
 class EditorViewModel(
     private val metadataReader: MetadataReader,
@@ -73,8 +55,24 @@ class EditorViewModel(
     private var loadJob: Job? = null
     private var exportJob: Job? = null
     private var playerUnloadedForExport = false
+    private var restoreAttempted = false
 
+    /** The player for the PlayerView. */
+    val player: Player? get() = playerBridge.player
+
+    override fun onCleared() {
+        playerBridge.release()
+    }
+
+    /**
+     * Reopens the last session, once per ViewModel. Safe to call on every Activity create:
+     * after a configuration change the ViewModel (and its state) is kept, so this is a no-op;
+     * after process death the ViewModel is new and the session is restored.
+     */
     fun restoreLastSessionIfAvailable() {
+        if (restoreAttempted) return
+        restoreAttempted = true
+        if (_uiState.value.video != null) return
         val snapshot = sessionRepository.load() ?: return
         viewModelScope.launch(mainDispatcher) {
             val uri = Uri.parse(snapshot.sourceUriString)
@@ -182,8 +180,26 @@ class EditorViewModel(
             EditorEvent.ExportPickerLaunched -> _uiState.update { it.copy(pendingExportPickerName = null) }
             is EditorEvent.StartExport -> startExport(ExportTarget.Picked(event.destinationUriString))
             EditorEvent.CancelExport -> cancelExport()
+            EditorEvent.RequestDeleteOriginal -> {
+                if (_uiState.value.canDeleteOriginal) {
+                    _uiState.update { it.copy(isDeleteOriginalDialogVisible = true) }
+                }
+            }
+            EditorEvent.DismissDeleteOriginalDialog ->
+                _uiState.update { it.copy(isDeleteOriginalDialogVisible = false) }
+            EditorEvent.ConfirmDeleteOriginal -> deleteOriginal()
+            EditorEvent.KeepOriginal -> _uiState.update {
+                it.copy(originalAfterSave = null, isDeleteOriginalDialogVisible = false)
+            }
             EditorEvent.DismissError -> _uiState.update { it.copy(errorMessage = null) }
             EditorEvent.DismissStatus -> _uiState.update { it.copy(statusMessage = null) }
+        }
+    }
+
+    /** Called ~20 times a second while the editor is visible; follows the player when playing. */
+    fun onPlaybackTick() {
+        if (playerBridge.isPlaying()) {
+            onPlayerPositionTick(positionUs = playerBridge.currentPositionUs(), isPlaying = true)
         }
     }
 
@@ -328,7 +344,11 @@ class EditorViewModel(
                 directoryPlaylist = playlist.withCurrentUri(meta.uriString),
                 treeUriString = treeUriString,
                 pendingNavigationTarget = null,
-                errorMessage = null
+                errorMessage = null,
+                // A different video is open now; the delete offer belonged to the previous one.
+                originalAfterSave = null,
+                isDeleteOriginalDialogVisible = false,
+                exportSizeChange = null
             )
         }
         playerBridge.load(meta.uriString)
@@ -356,40 +376,21 @@ class EditorViewModel(
         applyEdlChange(nextEdl)
     }
 
-    private fun applyEdlChange(nextEdl: EdlState) {
-        edlHistory = edlHistory.push(nextEdl)
-        _uiState.update {
-            it.copy(
-                edl = edlHistory.current,
-                canUndo = edlHistory.canUndo,
-                canRedo = edlHistory.canRedo
-            )
-        }
-        persistSession()
-    }
+    private fun applyEdlChange(nextEdl: EdlState) = publishHistory(edlHistory.push(nextEdl))
 
     private fun performUndo() {
-        if (!edlHistory.canUndo) return
-        edlHistory = edlHistory.undo()
-        _uiState.update {
-            it.copy(
-                edl = edlHistory.current,
-                canUndo = edlHistory.canUndo,
-                canRedo = edlHistory.canRedo
-            )
-        }
-        persistSession()
+        if (edlHistory.canUndo) publishHistory(edlHistory.undo())
     }
 
     private fun performRedo() {
-        if (!edlHistory.canRedo) return
-        edlHistory = edlHistory.redo()
+        if (edlHistory.canRedo) publishHistory(edlHistory.redo())
+    }
+
+    /** Makes [history] current, mirrors it into the UI state and saves the session. */
+    private fun publishHistory(history: EdlHistory) {
+        edlHistory = history
         _uiState.update {
-            it.copy(
-                edl = edlHistory.current,
-                canUndo = edlHistory.canUndo,
-                canRedo = edlHistory.canRedo
-            )
+            it.copy(edl = history.current, canUndo = history.canUndo, canRedo = history.canRedo)
         }
         persistSession()
     }
@@ -435,6 +436,7 @@ class EditorViewModel(
                     isExporting = true,
                     isExportDialogVisible = false,
                     exportProgress = 0f,
+                    exportPhase = ExportPhase.ENCODING,
                     errorMessage = null,
                     statusMessage = null
                 )
@@ -449,7 +451,9 @@ class EditorViewModel(
                 rotationDegrees = video.rotationDegrees,
                 mode = state.exportMode,
                 onProgress = { progress ->
-                    _uiState.update { it.copy(exportProgress = progress.coerceIn(0f, 1f)) }
+                    _uiState.update {
+                        it.copy(exportProgress = progress.fraction.coerceIn(0f, 1f), exportPhase = progress.phase)
+                    }
                 }
             )
 
@@ -457,41 +461,30 @@ class EditorViewModel(
                 is ExportOutcome.Saved -> {
                     playerUnloadedForExport = false
                     _uiState.update { it.copy(isExporting = false, exportProgress = 1f) }
-                    continueEditingExportedVideo(outcome, state.treeUriString)
+                    continueEditingExportedVideo(
+                        outcome = outcome,
+                        treeUriString = state.treeUriString,
+                        original = OriginalVideo(video.uriString, video.displayName),
+                        // Read before the export: a replace overwrites the file.
+                        beforeBytes = video.sizeBytes
+                    )
                 }
-                ExportOutcome.Cancelled -> {
-                    restorePlayerAfterAbortedExport()
-                    _uiState.update {
-                        it.copy(
-                            isExporting = false,
-                            exportProgress = 0f,
-                            statusMessage = "Export cancelled"
-                        )
-                    }
+                ExportOutcome.Cancelled -> endAbortedExport { it.copy(statusMessage = "Export cancelled") }
+                is ExportOutcome.NeedsPicker -> endAbortedExport {
+                    it.copy(
+                        pendingExportPickerName = outcome.suggestedName,
+                        statusMessage = "Can't save into this folder directly. Choose where to save."
+                    )
                 }
-                is ExportOutcome.NeedsPicker -> {
-                    restorePlayerAfterAbortedExport()
-                    _uiState.update {
-                        it.copy(
-                            isExporting = false,
-                            exportProgress = 0f,
-                            pendingExportPickerName = outcome.suggestedName,
-                            statusMessage = "Can't save into this folder directly. Choose where to save."
-                        )
-                    }
-                }
-                is ExportOutcome.Failed -> {
-                    restorePlayerAfterAbortedExport()
-                    _uiState.update {
-                        it.copy(
-                            isExporting = false,
-                            exportProgress = 0f,
-                            errorMessage = outcome.message
-                        )
-                    }
-                }
+                is ExportOutcome.Failed -> endAbortedExport { it.copy(errorMessage = outcome.message) }
             }
         }
+    }
+
+    /** Resets export state after an export that produced nothing, then applies [extra]. */
+    private fun endAbortedExport(extra: (EditorUiState) -> EditorUiState) {
+        restorePlayerAfterAbortedExport()
+        _uiState.update { extra(it.copy(isExporting = false, exportProgress = 0f)) }
     }
 
     /**
@@ -500,7 +493,9 @@ class EditorViewModel(
      */
     private suspend fun continueEditingExportedVideo(
         outcome: ExportOutcome.Saved,
-        treeUriString: String?
+        treeUriString: String?,
+        original: OriginalVideo,
+        beforeBytes: Long?
     ) {
         loadVideoInternal(
             uriString = outcome.uriString,
@@ -517,13 +512,76 @@ class EditorViewModel(
                         "Replaced $name. You can keep cutting."
                     } else {
                         "Saved as $name. You can keep cutting."
-                    }
+                    },
+                    originalAfterSave = original.takeIf { isSeparateFile(it, reopened.uriString, name) },
+                    exportSizeChange = sizeChange(beforeBytes, reopened.sizeBytes)
                 )
             }
         } else {
             _uiState.update {
                 it.copy(statusMessage = "Export complete, but the saved file could not be reopened here.")
             }
+        }
+    }
+
+    private fun sizeChange(beforeBytes: Long?, afterBytes: Long?): ExportSizeChange? =
+        if (beforeBytes != null && afterBytes != null && beforeBytes > 0L && afterBytes > 0L) {
+            ExportSizeChange(beforeBytes, afterBytes)
+        } else {
+            null
+        }
+
+    /**
+     * The original may only be offered for deletion when it is clearly not the file that was
+     * just saved. A file picked in "Choose name and location" can be an existing file the user
+     * chose to overwrite, and the same file can be reached through different URIs, so the
+     * names must differ too (ignoring case, for FAT-formatted SD cards). A save as new file
+     * always gets a new name (`_edited`, or a numbered copy), so it is always offered.
+     */
+    private fun isSeparateFile(original: OriginalVideo, savedUriString: String, savedName: String): Boolean =
+        original.uriString != savedUriString && !original.displayName.equals(savedName, ignoreCase = true)
+
+    private fun deleteOriginal() {
+        val state = _uiState.value
+        val original = state.originalAfterSave
+        _uiState.update { it.copy(isDeleteOriginalDialogVisible = false) }
+        if (original == null || !state.canDeleteOriginal) return
+        // Never the file that is open in the editor.
+        if (original.uriString == state.video?.uriString) return
+
+        viewModelScope.launch(mainDispatcher) {
+            _uiState.update { it.copy(isDeletingOriginal = true, errorMessage = null, statusMessage = null) }
+            val outcome = exportCoordinator.deleteOriginal(original.uriString)
+            _uiState.update { it.copy(isDeletingOriginal = false) }
+            when (outcome) {
+                DeleteOutcome.Deleted -> {
+                    _uiState.update {
+                        it.copy(
+                            originalAfterSave = null,
+                            statusMessage = "Deleted the original, ${original.displayName}."
+                        )
+                    }
+                    refreshPlaylistAfterDelete()
+                }
+                DeleteOutcome.Declined -> _uiState.update {
+                    it.copy(statusMessage = "Kept the original, ${original.displayName}.")
+                }
+                is DeleteOutcome.Failed -> _uiState.update { it.copy(errorMessage = outcome.message) }
+            }
+        }
+    }
+
+    /** The deleted original must drop out of Next / Previous. */
+    private suspend fun refreshPlaylistAfterDelete() {
+        val state = _uiState.value
+        val current = state.video ?: return
+        val playlist = directoryScanner.scanSiblings(
+            Uri.parse(current.uriString),
+            state.treeUriString?.let { Uri.parse(it) }
+        )
+        _uiState.update {
+            if (it.video?.uriString != current.uriString) it
+            else it.copy(directoryPlaylist = playlist.withCurrentUri(current.uriString))
         }
     }
 
@@ -542,14 +600,7 @@ class EditorViewModel(
         if (!state.isExporting || state.isFinalizingExport) return
         exportJob?.cancel()
         exportJob = null
-        restorePlayerAfterAbortedExport()
-        _uiState.update {
-            it.copy(
-                isExporting = false,
-                exportProgress = 0f,
-                statusMessage = "Export cancelled"
-            )
-        }
+        endAbortedExport { it.copy(statusMessage = "Export cancelled") }
     }
 
     private fun persistSession() {

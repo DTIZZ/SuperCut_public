@@ -3,17 +3,23 @@ package com.supercut.app.ui
 import android.net.Uri
 import app.cash.turbine.test
 import com.supercut.app.edl.TimeRangeUs
+import com.supercut.app.export.DeleteOutcome
+import com.supercut.app.export.ExportCoordinator
 import com.supercut.app.export.ExportMode
+import com.supercut.app.export.ExportPhase
+import com.supercut.app.export.ExportProgress
 import com.supercut.app.export.ExportOutcome
 import com.supercut.app.export.ExportTarget
 import com.supercut.app.media.DirectoryPlaylist
 import com.supercut.app.media.DirectoryScanner
 import com.supercut.app.media.DirectoryVideoEntry
 import com.supercut.app.media.MetadataReader
+import com.supercut.app.media.PlayerBridge
 import com.supercut.app.media.VideoMetadata
 import com.supercut.app.session.SessionRepository
 import com.supercut.app.session.SessionSnapshot
 import io.mockk.coEvery
+import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.mockkStatic
@@ -21,6 +27,7 @@ import io.mockk.unmockkStatic
 import io.mockk.verify
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
 import org.junit.jupiter.api.AfterEach
@@ -54,7 +61,8 @@ class EditorViewModelTest {
         hasVideoTrack = true,
         hasAudioTrack = true,
         frameRate = 30f,
-        isHdr = false
+        isHdr = false,
+        sizeBytes = 50_000_000L
     )
 
     private val video2 = video1.copy(
@@ -172,15 +180,16 @@ class EditorViewModelTest {
     private val editedVideo = video1.copy(
         uriString = "content://test/1_edited",
         displayName = "clip1_edited.mp4",
-        durationUs = 8_000_000L
+        durationUs = 8_000_000L,
+        sizeBytes = 40_000_000L
     )
 
     private fun stubExport(answer: (ExportTarget) -> ExportOutcome) {
         coEvery {
             exportCoordinator.export(any(), any(), any(), any(), any(), any(), any(), any())
         } coAnswers {
-            val onProgress = arg<(Float) -> Unit>(7)
-            onProgress(0.5f)
+            val onProgress = arg<(ExportProgress) -> Unit>(7)
+            onProgress(ExportProgress(0.5f, ExportPhase.ENCODING))
             answer(arg(3))
         }
     }
@@ -311,6 +320,171 @@ class EditorViewModelTest {
         assertEquals("clip1_edited.mp4", viewModel.uiState.value.video?.displayName)
     }
 
+    private fun TestScope.saveClip1AsNew() {
+        stubExport { ExportOutcome.Saved("content://test/1_edited", replacedSource = false) }
+        openClip1()
+        advanceUntilIdle()
+        viewModel.onEvent(EditorEvent.AddCut(TimeRangeUs(1_000_000L, 3_000_000L)))
+        viewModel.onEvent(EditorEvent.ExportSaveAsNew)
+    }
+
+    @Test
+    fun `save as new offers to delete the original and deletes it after confirmation`() = runTest(testDispatcher) {
+        coEvery { exportCoordinator.deleteOriginal("content://test/1") } returns DeleteOutcome.Deleted
+        saveClip1AsNew()
+        advanceUntilIdle()
+
+        val saved = viewModel.uiState.value
+        assertEquals("clip1_edited.mp4", saved.video?.displayName)
+        assertEquals(OriginalVideo("content://test/1", "clip1.mp4"), saved.originalAfterSave)
+        assertTrue(saved.canDeleteOriginal)
+
+        // The button only opens the confirmation; nothing is deleted yet.
+        viewModel.onEvent(EditorEvent.RequestDeleteOriginal)
+        assertTrue(viewModel.uiState.value.isDeleteOriginalDialogVisible)
+        coVerify(exactly = 0) { exportCoordinator.deleteOriginal(any()) }
+
+        viewModel.onEvent(EditorEvent.ConfirmDeleteOriginal)
+        advanceUntilIdle()
+
+        coVerify(exactly = 1) { exportCoordinator.deleteOriginal("content://test/1") }
+        val state = viewModel.uiState.value
+        assertNull(state.originalAfterSave)
+        assertFalse(state.isDeleteOriginalDialogVisible)
+        assertEquals("clip1_edited.mp4", state.video?.displayName)
+        assertEquals("Deleted the original, clip1.mp4.", state.statusMessage)
+    }
+
+    @Test
+    fun `cancelling the confirmation keeps the original`() = runTest(testDispatcher) {
+        saveClip1AsNew()
+        advanceUntilIdle()
+
+        viewModel.onEvent(EditorEvent.RequestDeleteOriginal)
+        viewModel.onEvent(EditorEvent.DismissDeleteOriginalDialog)
+        advanceUntilIdle()
+
+        coVerify(exactly = 0) { exportCoordinator.deleteOriginal(any()) }
+        assertNotNull(viewModel.uiState.value.originalAfterSave)
+
+        viewModel.onEvent(EditorEvent.KeepOriginal)
+        assertNull(viewModel.uiState.value.originalAfterSave)
+    }
+
+    @Test
+    fun `declined system prompt keeps the offer so it can be retried`() = runTest(testDispatcher) {
+        coEvery { exportCoordinator.deleteOriginal(any()) } returns DeleteOutcome.Declined
+        saveClip1AsNew()
+        advanceUntilIdle()
+
+        viewModel.onEvent(EditorEvent.RequestDeleteOriginal)
+        viewModel.onEvent(EditorEvent.ConfirmDeleteOriginal)
+        advanceUntilIdle()
+
+        val state = viewModel.uiState.value
+        assertEquals("Kept the original, clip1.mp4.", state.statusMessage)
+        assertNotNull(state.originalAfterSave)
+        assertTrue(state.canDeleteOriginal)
+    }
+
+    @Test
+    fun `shows the size estimate while cutting and the size change after saving`() = runTest(testDispatcher) {
+        stubExport { ExportOutcome.Saved("content://test/1_edited", replacedSource = false) }
+        openClip1()
+        advanceUntilIdle()
+        assertNull(viewModel.uiState.value.estimatedExportBytes)
+
+        // Cutting 2 s of a 10 s, 50 MB video leaves about 40 MB.
+        viewModel.onEvent(EditorEvent.AddCut(TimeRangeUs(1_000_000L, 3_000_000L)))
+        assertEquals(40_000_000L, viewModel.uiState.value.estimatedExportBytes)
+        viewModel.onEvent(EditorEvent.SetExportMode(ExportMode.PRECISE_REENCODE))
+        assertNull(viewModel.uiState.value.estimatedExportBytes)
+
+        viewModel.onEvent(EditorEvent.ExportSaveAsNew)
+        advanceUntilIdle()
+        assertEquals(ExportSizeChange(50_000_000L, 40_000_000L), viewModel.uiState.value.exportSizeChange)
+
+        // Opening another video drops the comparison.
+        coEvery { metadataReader.read(match { it.toString() == "content://test/2" }) } returns Result.success(video2)
+        viewModel.onEvent(EditorEvent.OpenVideo("content://test/2"))
+        advanceUntilIdle()
+        assertNull(viewModel.uiState.value.exportSizeChange)
+    }
+
+    @Test
+    fun `replace compares against the size from before the overwrite`() = runTest(testDispatcher) {
+        stubExport { ExportOutcome.Saved("content://test/1", replacedSource = true) }
+        openClip1()
+        advanceUntilIdle()
+        // After the overwrite the same URI reads back as the smaller file.
+        coEvery { metadataReader.read(match { it.toString() == "content://test/1" }) } returns
+            Result.success(video1.copy(sizeBytes = 30_000_000L, durationUs = 6_000_000L))
+        viewModel.onEvent(EditorEvent.AddCut(TimeRangeUs(1_000_000L, 5_000_000L)))
+        viewModel.onEvent(EditorEvent.ExportReplaceOriginal)
+        advanceUntilIdle()
+
+        assertEquals(ExportSizeChange(50_000_000L, 30_000_000L), viewModel.uiState.value.exportSizeChange)
+    }
+
+    @Test
+    fun `no size comparison when a size is unknown`() = runTest(testDispatcher) {
+        stubExport { ExportOutcome.Saved("content://test/1_edited", replacedSource = false) }
+        openClip1()
+        coEvery { metadataReader.read(match { it.toString() == "content://test/1_edited" }) } returns
+            Result.success(editedVideo.copy(sizeBytes = null))
+        advanceUntilIdle()
+        viewModel.onEvent(EditorEvent.AddCut(TimeRangeUs(1_000_000L, 3_000_000L)))
+        viewModel.onEvent(EditorEvent.ExportSaveAsNew)
+        advanceUntilIdle()
+
+        assertEquals("clip1_edited.mp4", viewModel.uiState.value.video?.displayName)
+        assertNull(viewModel.uiState.value.exportSizeChange)
+    }
+
+    @Test
+    fun `replace original offers no delete`() = runTest(testDispatcher) {
+        stubExport { ExportOutcome.Saved("content://test/1", replacedSource = true) }
+        openClip1()
+        advanceUntilIdle()
+        viewModel.onEvent(EditorEvent.AddCut(TimeRangeUs(1_000_000L, 3_000_000L)))
+        viewModel.onEvent(EditorEvent.ExportReplaceOriginal)
+        advanceUntilIdle()
+
+        assertNull(viewModel.uiState.value.originalAfterSave)
+        viewModel.onEvent(EditorEvent.RequestDeleteOriginal)
+        viewModel.onEvent(EditorEvent.ConfirmDeleteOriginal)
+        advanceUntilIdle()
+        coVerify(exactly = 0) { exportCoordinator.deleteOriginal(any()) }
+    }
+
+    @Test
+    fun `picked file with the original's name is not offered for deletion`() = runTest(testDispatcher) {
+        // e.g. the user chose to overwrite a file called clip1.mp4 in the picker.
+        coEvery { metadataReader.read(match { it.toString() == "content://picked/9" }) } returns
+            Result.success(video1.copy(uriString = "content://picked/9", displayName = "CLIP1.mp4"))
+        stubExport { ExportOutcome.Saved("content://picked/9", replacedSource = false) }
+        openClip1()
+        advanceUntilIdle()
+        viewModel.onEvent(EditorEvent.AddCut(TimeRangeUs(1_000_000L, 3_000_000L)))
+        viewModel.onEvent(EditorEvent.StartExport("content://picked/9"))
+        advanceUntilIdle()
+
+        assertEquals("content://picked/9", viewModel.uiState.value.video?.uriString)
+        assertNull(viewModel.uiState.value.originalAfterSave)
+    }
+
+    @Test
+    fun `opening another video drops the delete offer`() = runTest(testDispatcher) {
+        coEvery { metadataReader.read(match { it.toString() == "content://test/2" }) } returns Result.success(video2)
+        saveClip1AsNew()
+        advanceUntilIdle()
+        assertNotNull(viewModel.uiState.value.originalAfterSave)
+
+        viewModel.onEvent(EditorEvent.OpenVideo("content://test/2"))
+        advanceUntilIdle()
+        assertNull(viewModel.uiState.value.originalAfterSave)
+    }
+
     @Test
     fun `choose location asks for the picker with the edited name`() = runTest(testDispatcher) {
         openClip1()
@@ -358,5 +532,79 @@ class EditorViewModelTest {
 
         verify { sessionRepository.clear() }
         assertNull(viewModel.uiState.value.video)
+    }
+
+    @Test
+    fun `session restore runs once per ViewModel so recreation keeps current edits`() = runTest(testDispatcher) {
+        every { sessionRepository.load() } returns SessionSnapshot(
+            sourceUriString = "content://test/1",
+            durationUs = 10_000_000L,
+            cuts = listOf(TimeRangeUs(1_000_000L, 2_000_000L)),
+            playheadUs = 500_000L,
+            exportModeName = ExportMode.FAST_STREAM_COPY.name
+        )
+        coEvery { metadataReader.read(any()) } returns Result.success(video1)
+        coEvery { directoryScanner.scanSiblings(any(), any()) } returns playlist
+
+        viewModel.restoreLastSessionIfAvailable()
+        advanceUntilIdle()
+        assertEquals(1, viewModel.uiState.value.edl.normalizedCuts.size)
+
+        // A new edit, then the Activity is recreated and asks again: nothing is reloaded.
+        viewModel.onEvent(EditorEvent.AddCut(TimeRangeUs(5_000_000L, 6_000_000L)))
+        viewModel.restoreLastSessionIfAvailable()
+        advanceUntilIdle()
+
+        assertEquals(2, viewModel.uiState.value.edl.normalizedCuts.size)
+        verify(exactly = 1) { sessionRepository.load() }
+    }
+
+    @Test
+    fun `session restore is skipped when a video is already open`() = runTest(testDispatcher) {
+        openClip1()
+        advanceUntilIdle()
+
+        viewModel.restoreLastSessionIfAvailable()
+        advanceUntilIdle()
+
+        verify(exactly = 0) { sessionRepository.load() }
+        assertEquals("clip1.mp4", viewModel.uiState.value.video?.displayName)
+    }
+
+    @Test
+    fun `cancel is ignored once the export is being written out`() = runTest(testDispatcher) {
+        coEvery {
+            exportCoordinator.export(any(), any(), any(), any(), any(), any(), any(), any())
+        } coAnswers {
+            val onProgress = arg<(ExportProgress) -> Unit>(7)
+            onProgress(ExportProgress(0.95f, ExportPhase.WRITING))
+            assertTrue(viewModel.uiState.value.isFinalizingExport)
+            viewModel.onEvent(EditorEvent.CancelExport)
+            ExportOutcome.Saved("content://test/1_edited", replacedSource = false)
+        }
+        openClip1()
+        advanceUntilIdle()
+        viewModel.onEvent(EditorEvent.AddCut(TimeRangeUs(1_000_000L, 3_000_000L)))
+
+        viewModel.onEvent(EditorEvent.ExportSaveAsNew)
+        advanceUntilIdle()
+
+        assertEquals("Saved as clip1_edited.mp4. You can keep cutting.", viewModel.uiState.value.statusMessage)
+    }
+
+    @Test
+    fun `playback tick follows the player only while it plays`() = runTest(testDispatcher) {
+        openClip1()
+        advanceUntilIdle()
+
+        every { playerBridge.isPlaying() } returns false
+        every { playerBridge.currentPositionUs() } returns 4_000_000L
+        viewModel.onPlaybackTick()
+        assertEquals(0L, viewModel.uiState.value.playheadUs)
+
+        every { playerBridge.isPlaying() } returns true
+        viewModel.onPlaybackTick()
+        assertEquals(4_000_000L, viewModel.uiState.value.playheadUs)
+        assertTrue(viewModel.uiState.value.isPlaying)
     }
 }

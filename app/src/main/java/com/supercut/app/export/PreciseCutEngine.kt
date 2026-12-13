@@ -1,6 +1,8 @@
 package com.supercut.app.export
 
 import android.content.Context
+import android.os.Handler
+import android.os.Looper
 import androidx.annotation.OptIn
 import androidx.media3.common.MediaItem
 import androidx.media3.common.util.UnstableApi
@@ -11,8 +13,6 @@ import androidx.media3.transformer.ExportException
 import androidx.media3.transformer.ProgressHolder
 import androidx.media3.transformer.Transformer
 import kotlinx.coroutines.CoroutineDispatcher
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlin.coroutines.resume
@@ -79,29 +79,36 @@ class PreciseCutEngine(
                 })
                 .build()
 
-            continuation.invokeOnCancellation {
-                transformer.cancel()
-            }
-
-            transformer.start(composition, request.outputFile.absolutePath)
-
-            // Poll Transformer progress cleanly on mainDispatcher while active
+            // Poll Transformer progress on the main looper while the export runs.
             val progressHolder = ProgressHolder()
-            val handler = android.os.Handler(android.os.Looper.getMainLooper())
+            val handler = Handler(Looper.getMainLooper())
             val pollRunnable = object : Runnable {
                 override fun run() {
                     if (!continuation.isActive) return
-                    val state = transformer.getProgress(progressHolder)
-                    if (state == Transformer.PROGRESS_STATE_AVAILABLE) {
+                    if (transformer.getProgress(progressHolder) == Transformer.PROGRESS_STATE_AVAILABLE) {
                         onProgress((progressHolder.progress / 100f).coerceIn(0f, 1f))
                     }
-                    handler.postDelayed(this, 100L)
+                    handler.postDelayed(this, PROGRESS_POLL_MS)
                 }
             }
-            handler.post(pollRunnable)
+
+            // A CancellableContinuation accepts only one cancellation handler; registering a
+            // second throws IllegalStateException, so both clean-ups live here.
+            // Transformer must be driven from the thread it was built on (main).
             continuation.invokeOnCancellation {
-                handler.removeCallbacks(pollRunnable)
+                val cleanUp = Runnable {
+                    handler.removeCallbacks(pollRunnable)
+                    transformer.cancel()
+                }
+                if (Looper.myLooper() == Looper.getMainLooper()) cleanUp.run() else handler.post(cleanUp)
             }
+
+            transformer.start(composition, request.outputFile.absolutePath)
+            handler.post(pollRunnable)
         }
+    }
+
+    private companion object {
+        const val PROGRESS_POLL_MS = 100L
     }
 }

@@ -36,7 +36,7 @@ class FastCutEngine(
         }
 
         val videoExtractor = MediaExtractor()
-        var audioExtractor: MediaExtractor? = null
+        val audioLanes = mutableListOf<AudioLane>()
         var muxer: MediaMuxer? = null
         var muxerStarted = false
 
@@ -44,9 +44,9 @@ class FastCutEngine(
             videoExtractor.setDataSource(context, request.sourceUri, null)
 
             var srcVideoTrack = -1
-            var srcAudioTrack = -1
             var videoFormat: MediaFormat? = null
-            var audioFormat: MediaFormat? = null
+            // Every audio track is kept (not just the first), so nothing is lost on replace.
+            val srcAudioTracks = mutableListOf<Pair<Int, MediaFormat>>()
             var maxBufferSize = DEFAULT_BUFFER_SIZE
 
             for (i in 0 until videoExtractor.trackCount) {
@@ -58,9 +58,8 @@ class FastCutEngine(
                     if (fmt.containsKey(MediaFormat.KEY_MAX_INPUT_SIZE)) {
                         maxBufferSize = maxOf(maxBufferSize, fmt.getInteger(MediaFormat.KEY_MAX_INPUT_SIZE))
                     }
-                } else if (mime.startsWith("audio/") && srcAudioTrack == -1) {
-                    srcAudioTrack = i
-                    audioFormat = fmt
+                } else if (mime.startsWith("audio/")) {
+                    srcAudioTracks += i to fmt
                     if (fmt.containsKey(MediaFormat.KEY_MAX_INPUT_SIZE)) {
                         maxBufferSize = maxOf(maxBufferSize, fmt.getInteger(MediaFormat.KEY_MAX_INPUT_SIZE))
                     }
@@ -77,13 +76,12 @@ class FastCutEngine(
             }
 
             val dstVideoTrack = muxer.addTrack(videoFormat)
-            var dstAudioTrack = -1
-            if (srcAudioTrack != -1 && audioFormat != null) {
-                dstAudioTrack = muxer.addTrack(audioFormat)
-                audioExtractor = MediaExtractor().apply {
-                    setDataSource(context, request.sourceUri, null)
-                    selectTrack(srcAudioTrack)
-                }
+            for ((srcTrack, format) in srcAudioTracks) {
+                val dstTrack = muxer.addTrack(format)
+                val extractor = MediaExtractor()
+                audioLanes += AudioLane(extractor, dstTrack)
+                extractor.setDataSource(context, request.sourceUri, null)
+                extractor.selectTrack(srcTrack)
             }
 
             videoExtractor.selectTrack(srcVideoTrack)
@@ -108,57 +106,19 @@ class FastCutEngine(
                     continue
                 }
 
-                // Write video samples in natural decode order
-                var maxVideoPtsInSegmentUs = snappedStartUs
-                while (true) {
-                    coroutineContext.ensureActive()
-                    val sampleTimeUs = videoExtractor.sampleTime
-                    if (sampleTimeUs < 0L || sampleTimeUs >= segment.endUs) break
-
-                    buffer.clear()
-                    val sampleSize = videoExtractor.readSampleData(buffer, 0)
-                    if (sampleSize < 0) break
-
-                    val relativePtsUs = (sampleTimeUs - snappedStartUs).coerceAtLeast(0L)
-                    bufferInfo.offset = 0
-                    bufferInfo.size = sampleSize
-                    bufferInfo.presentationTimeUs = outputOffsetUs + relativePtsUs
-                    bufferInfo.flags = videoExtractor.sampleFlags
-
-                    muxer.writeSampleData(dstVideoTrack, buffer, bufferInfo)
-                    if (sampleTimeUs > maxVideoPtsInSegmentUs) {
-                        maxVideoPtsInSegmentUs = sampleTimeUs
-                    }
-
-                    if (!videoExtractor.advance()) break
-                }
-
-                // Re-align audio to the actual snapped video start
-                if (audioExtractor != null && dstAudioTrack != -1) {
-                    audioExtractor.seekTo(snappedStartUs, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
-                    while (true) {
-                        coroutineContext.ensureActive()
-                        val audioTimeUs = audioExtractor.sampleTime
-                        if (audioTimeUs < 0L || audioTimeUs >= segment.endUs) break
-
-                        if (audioTimeUs < snappedStartUs) {
-                            if (!audioExtractor.advance()) break
-                            continue
-                        }
-
-                        buffer.clear()
-                        val sampleSize = audioExtractor.readSampleData(buffer, 0)
-                        if (sampleSize < 0) break
-
-                        val relativePtsUs = (audioTimeUs - snappedStartUs).coerceAtLeast(0L)
-                        bufferInfo.offset = 0
-                        bufferInfo.size = sampleSize
-                        bufferInfo.presentationTimeUs = outputOffsetUs + relativePtsUs
-                        bufferInfo.flags = audioExtractor.sampleFlags
-
-                        muxer.writeSampleData(dstAudioTrack, buffer, bufferInfo)
-                        if (!audioExtractor.advance()) break
-                    }
+                // Video in natural decode order, then audio re-aligned to the snapped video start.
+                copySamples(
+                    videoExtractor, muxer, dstVideoTrack, buffer, bufferInfo,
+                    fromUs = snappedStartUs, untilUs = segment.endUs, outputOffsetUs = outputOffsetUs,
+                    skipEarlierSamples = false
+                )
+                for (lane in audioLanes) {
+                    lane.extractor.seekTo(snappedStartUs, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
+                    copySamples(
+                        lane.extractor, muxer, lane.dstTrack, buffer, bufferInfo,
+                        fromUs = snappedStartUs, untilUs = segment.endUs, outputOffsetUs = outputOffsetUs,
+                        skipEarlierSamples = true
+                    )
                 }
 
                 val segmentActualSpanUs = (segment.endUs - snappedStartUs).coerceAtLeast(0L)
@@ -167,6 +127,10 @@ class FastCutEngine(
                 onProgress((processedDurationUs.toFloat() / totalDurationUs.toFloat()).coerceIn(0f, 1f))
             }
 
+            // stop() writes the index (moov). If it fails the file is unplayable, so it must be
+            // reported as an error here rather than swallowed in finally.
+            muxerStarted = false
+            muxer.stop()
             onProgress(1f)
             ExportResult.Success(request.outputFile)
         } catch (ce: CancellationException) {
@@ -190,12 +154,62 @@ class FastCutEngine(
                 videoExtractor.release()
             } catch (_: RuntimeException) {
             }
-            try {
-                audioExtractor?.release()
-            } catch (_: RuntimeException) {
+            for (lane in audioLanes) {
+                try {
+                    lane.extractor.release()
+                } catch (_: RuntimeException) {
+                }
             }
         }
     }
+
+    /**
+     * Writes the samples of [extractor]'s selected track with time in `[fromUs, untilUs)` to
+     * [track], in the order the extractor yields them, re-timed so [fromUs] lands on
+     * [outputOffsetUs].
+     *
+     * Samples timed before [fromUs] are dropped when [skipEarlierSamples] is set (audio after a
+     * sync seek). Otherwise they are kept with their time clamped to [fromUs], so B-frames that
+     * follow the keyframe in decode order are never dropped or reordered (video).
+     */
+    private suspend fun copySamples(
+        extractor: MediaExtractor,
+        muxer: MediaMuxer,
+        track: Int,
+        buffer: ByteBuffer,
+        info: MediaCodec.BufferInfo,
+        fromUs: Long,
+        untilUs: Long,
+        outputOffsetUs: Long,
+        skipEarlierSamples: Boolean
+    ) {
+        while (true) {
+            coroutineContext.ensureActive()
+            val sampleTimeUs = extractor.sampleTime
+            if (sampleTimeUs < 0L || sampleTimeUs >= untilUs) return
+
+            if (sampleTimeUs >= fromUs || !skipEarlierSamples) {
+                buffer.clear()
+                val sampleSize = extractor.readSampleData(buffer, 0)
+                if (sampleSize < 0) return
+                info.offset = 0
+                info.size = sampleSize
+                info.presentationTimeUs = outputOffsetUs + (sampleTimeUs - fromUs).coerceAtLeast(0L)
+                info.flags = muxerFlags(extractor.sampleFlags)
+                muxer.writeSampleData(track, buffer, info)
+            }
+
+            if (!extractor.advance()) return
+        }
+    }
+
+    /**
+     * Translates [MediaExtractor] sample flags to the [MediaCodec] buffer flags the muxer
+     * expects. The two sets don't share values (extractor ENCRYPTED == codec CODEC_CONFIG),
+     * so passing them through unchanged would mislabel samples.
+     */
+    private fun muxerFlags(sampleFlags: Int): Int =
+        if (sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC != 0) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
 
     /**
      * Seeks strictly forward to the next sync frame at or after [segment.startUs].
@@ -209,6 +223,8 @@ class FastCutEngine(
         }
         return if (t >= 0L) t else null
     }
+
+    private class AudioLane(val extractor: MediaExtractor, val dstTrack: Int)
 
     companion object {
         private const val DEFAULT_BUFFER_SIZE = 1024 * 1024

@@ -34,6 +34,12 @@ sealed interface EditorEvent {
     /** A destination picked in the system file picker. */
     data class StartExport(val destinationUriString: String) : EditorEvent
     data object CancelExport : EditorEvent
+    /** "Delete original" after a save as new file: asks for confirmation first. */
+    data object RequestDeleteOriginal : EditorEvent
+    data object ConfirmDeleteOriginal : EditorEvent
+    data object DismissDeleteOriginalDialog : EditorEvent
+    /** Hides the "Delete original" offer and leaves the original alone. */
+    data object KeepOriginal : EditorEvent
     data object DismissError : EditorEvent
     data object DismissStatus : EditorEvent
 }
